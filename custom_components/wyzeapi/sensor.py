@@ -38,7 +38,7 @@ from wyzeapy.services.air_purifier_service import AirPurifier
 from wyzeapy.services.camera_service import Camera
 from wyzeapy.services.irrigation_service import Irrigation, IrrigationService
 from wyzeapy.services.lock_service import Lock
-from wyzeapy.services.scale_service import Scale, ScaleService
+from wyzeapy.services.scale_service import Scale, ScaleFamilyMember, ScaleService
 from wyzeapy.services.switch_service import Switch, SwitchUsageService
 
 from .const import (
@@ -129,6 +129,14 @@ async def async_setup_entry(
                 WyzeScaleHeartRateSensor(scale),
             ]
         )
+        for member in scale.family_members:
+            if member.id:
+                sensors.extend(
+                    [
+                        WyzeScaleMemberWeightSensor(scale, member),
+                        WyzeScaleMemberLastMeasuredSensor(scale, member),
+                    ]
+                )
 
     # Get all irrigation devices
     irrigation_devices = await irrigation_service.get_irrigations()
@@ -899,6 +907,98 @@ class WyzeScaleWeightSensor(WyzeScaleBaseSensor):
     async def async_will_remove_from_hass(self) -> None:
         """Unregister updater on removal."""
         self._scale_service.unregister_updater(self._scale)
+
+
+class WyzeScaleMemberBaseSensor(WyzeScaleBaseSensor):
+    """Base class for a scale family member's measurements."""
+
+    def __init__(self, scale: Scale, member: ScaleFamilyMember) -> None:
+        """Initialize a family member sensor."""
+        super().__init__(scale)
+        self._member_id = member.id
+        self._member: ScaleFamilyMember | None = member
+
+    @property
+    def available(self) -> bool:
+        """Return whether this member's cloud data is available."""
+        return self._member is not None and self._member.available
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return scale and profile attributes."""
+        attributes: dict[str, Any] = {
+            ATTR_ATTRIBUTION: ATTRIBUTION,
+            "device model": self._scale.product_model,
+            "family_member_id": self._member_id,
+        }
+        if self._member is None:
+            return attributes
+
+        attributes["profile_name"] = self._member.nickname
+        for field in ("user_type", "member_type"):
+            value = getattr(self._member, field, None)
+            if value is not None:
+                attributes[field] = value
+        record = self._member.latest_record
+        if record and record.measure_ts is not None:
+            attributes["measure_ts"] = record.measure_ts
+        if record and record.measure_type is not None:
+            attributes["measure_type"] = record.measure_type
+        return attributes
+
+    @callback
+    def handle_scale_update(self, scale: Scale) -> None:
+        """Replace scale and member data after a cloud update."""
+        self._scale = scale
+        self._member = next(
+            (member for member in scale.family_members if member.id == self._member_id),
+            None,
+        )
+        self.async_write_ha_state()
+
+
+class WyzeScaleMemberWeightSensor(WyzeScaleMemberBaseSensor):
+    """Weight for a scale family member, including baby and pet profiles."""
+
+    _attr_device_class = SensorDeviceClass.WEIGHT
+    _attr_native_unit_of_measurement = UnitOfMass.KILOGRAMS
+    _attr_suggested_display_precision = 2
+
+    def __init__(self, scale: Scale, member: ScaleFamilyMember) -> None:
+        """Initialize a family member weight sensor."""
+        super().__init__(scale, member)
+        self._attr_name = f"{member.nickname} Weight"
+        self._attr_unique_id = f"{scale.mac}-{member.id}-weight"
+
+    @property
+    def native_value(self) -> float | None:
+        """Return this family member's weight in kilograms."""
+        if self._member is None or self._member.latest_record is None:
+            return None
+        return self._member.latest_record.weight_kg
+
+
+class WyzeScaleMemberLastMeasuredSensor(WyzeScaleMemberBaseSensor):
+    """Latest measurement timestamp for a scale family member."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_state_class = None
+
+    def __init__(self, scale: Scale, member: ScaleFamilyMember) -> None:
+        """Initialize a family member timestamp sensor."""
+        super().__init__(scale, member)
+        self._attr_name = f"{member.nickname} Last Measured"
+        self._attr_unique_id = f"{scale.mac}-{member.id}-last-measured"
+
+    @property
+    def native_value(self) -> datetime.datetime | None:
+        """Return this family member's latest measurement timestamp."""
+        if self._member is None or self._member.latest_record is None:
+            return None
+        measure_ts = self._member.latest_record.measure_ts
+        if measure_ts is None:
+            return None
+        return dt_util.utc_from_timestamp(measure_ts / 1000)
 
 
 class WyzeScaleBMISensor(WyzeScaleBaseSensor):
